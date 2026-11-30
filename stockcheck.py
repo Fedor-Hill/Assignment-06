@@ -1,4 +1,4 @@
-"""StockCheck Lite: Reorder & Stock Status Evaluation (Baseline v1).
+"""StockCheck Lite: Reorder & Stock Status Evaluation (Patched v2).
 
 Separates input validation, core business logic, and output formatting.
 """
@@ -11,11 +11,13 @@ import json
 import re
 import sys
 from dataclasses import asdict, dataclass
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
-# Baseline regex (audited in Task #05 for leading dash risk)
-SKU_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
+# Enforces alphanumeric start to prevent leading '-' ambiguity/formula triggers
+SKU_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,19}$")
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,7 @@ def _validate_int_field(
     if raw_value is None or raw_value == "":
         return None, f"{field_name} is required"
 
-    if isinstance(raw_value, float):
+    if isinstance(raw_value, (bool, float)):
         return None, f"{field_name} must be a whole integer"
 
     if isinstance(raw_value, str):
@@ -85,7 +87,7 @@ def validate_inputs(
         normalized_sku = sku.strip().upper()
         if not SKU_PATTERN.fullmatch(normalized_sku):
             errors.append(
-                "sku must be 3-20 characters using letters, digits, '-' or '_'"
+                "sku must be 3-20 characters, start with a letter or digit, and use only letters, digits, '-' or '_'"
             )
 
     stock_val, err = _validate_int_field(current_stock, "current_stock", 0, 100000)
@@ -127,7 +129,11 @@ def validate_inputs(
 def compute_reorder_status(validated: ValidatedStockInput) -> StockEvaluationResult:
     """Layer 2: Deterministic core business logic for reorder evaluation."""
     reorder_point = (validated.daily_usage * validated.lead_time_days) + validated.safety_stock
-    days_of_cover = round(validated.current_stock / validated.daily_usage, 1)
+    days_of_cover = float(
+        (Decimal(validated.current_stock) / Decimal(validated.daily_usage)).quantize(
+            Decimal("0.1"), rounding=ROUND_HALF_UP
+        )
+    )
 
     if validated.current_stock == 0:
         status = "OUT_OF_STOCK"
@@ -221,8 +227,16 @@ def evaluate_reorder_status(
     return format_result(computed)
 
 
+def _sanitize_csv_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula triggers in exported CSV cells."""
+    text = str(value)
+    if text.startswith(CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
+
 def export_csv_row(result: StockEvaluationResult, csv_path: Path) -> None:
-    """Append an evaluation result to a CSV file."""
+    """Append an evaluation result to a CSV file safely."""
     file_exists = csv_path.exists()
     with csv_path.open("a", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
@@ -240,13 +254,21 @@ def export_csv_row(result: StockEvaluationResult, csv_path: Path) -> None:
             )
         writer.writerow(
             [
-                result.ok,
-                result.sku or "",
-                result.status or "",
-                result.reorder_point if result.reorder_point is not None else "",
-                f"{result.days_of_cover:.1f}" if result.days_of_cover is not None else "",
-                result.recommended_order_qty if result.recommended_order_qty is not None else "",
-                result.message,
+                _sanitize_csv_cell(result.ok),
+                _sanitize_csv_cell(result.sku or ""),
+                _sanitize_csv_cell(result.status or ""),
+                _sanitize_csv_cell(
+                    result.reorder_point if result.reorder_point is not None else ""
+                ),
+                _sanitize_csv_cell(
+                    f"{result.days_of_cover:.1f}" if result.days_of_cover is not None else ""
+                ),
+                _sanitize_csv_cell(
+                    result.recommended_order_qty
+                    if result.recommended_order_qty is not None
+                    else ""
+                ),
+                _sanitize_csv_cell(result.message),
             ]
         )
 
@@ -276,13 +298,17 @@ def main(argv: list[str] | None = None) -> int:
         safety_stock=args.safety_stock,
     )
     if args.export_csv is not None:
-        export_csv_row(result, args.export_csv)
+        try:
+            export_csv_row(result, args.export_csv)
+        except OSError as exc:
+            print(f"ERROR: Unable to export CSV to {args.export_csv}: {exc}", file=sys.stderr)
+            return 2
 
     if args.json:
         print(json.dumps(asdict(result), indent=2))
     else:
         print(result.message)
-    return 0
+    return 0 if result.ok else 1
 
 
 if __name__ == "__main__":
